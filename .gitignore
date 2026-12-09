@@ -1,0 +1,5 @@
+*.orig
+*.preicon.bak
+*.preicon2.bak
+*.bak
+__pycache__/
