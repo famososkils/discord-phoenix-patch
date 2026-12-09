@@ -1,67 +1,71 @@
+<p align="center">
+  <img src="logo.png" width="180" alt="Discord Phoenix logo">
+</p>
+
 # discord-phoenix-patch
 
-Remove a tela **"No Access — This account does not have access to Phoenix"** do Discord Phoenix (o cliente Rust do Discord Canary) e troca ícone/nome para **Discord Phoenix**.
+Removes the **"No Access — This account does not have access to Phoenix"** gate from Discord Phoenix (the Rust client of Discord Canary) and rebrands icon/name to **Discord Phoenix**.
 
-![antes/depois](https://img.shields.io/badge/plataforma-Windows-0078D6) ![python](https://img.shields.io/badge/Python-3.8%2B-3776AB)
+![platform](https://img.shields.io/badge/platform-Windows-0078D6) ![python](https://img.shields.io/badge/Python-3.8%2B-3776AB)
 
-## O problema
+## The problem
 
-O Phoenix é distribuído em rollout gradual. Quem não está no experimento `2026-12-phoenix-app-access-desktop` vê a tela de bloqueio:
+Phoenix is rolled out gradually. If your account is not in the `2026-12-phoenix-app-access-desktop` experiment, you get the lockout screen:
 
 > **No Access** — This account does not have access to Phoenix. Switch back to keep using Discord.
 
-O bloqueio é **client-side**: o servidor aceita a conexão normalmente (o log mostra gateway `READY` e mensagens carregando); quem barra é uma função do próprio app (`access_gate.rs` → `is_access_gate_blocked`) que consulta a variante do experimento e, se não for a variante liberada, troca a UI pela tela de "No Access" e dispara o analytics `desktop_access_gate_blocked`.
+The lock is **client-side**: the server accepts the connection just fine (the log shows a gateway `READY` and messages loading); it is the app itself (`access_gate.rs` → `is_access_gate_blocked`) that checks your experiment variant and, when you are not in the allowed bucket, swaps the UI for the "No Access" screen and fires the `desktop_access_gate_blocked` analytics event.
 
-## O que o script faz
+## What the script does
 
-1. Localiza sua instalação em `%LOCALAPPDATA%\DiscordCanary` e a build atual do Phoenix (`install-state/phoenix.toml`).
-2. Fecha o DiscordCanary (use `--no-kill` para fechar manualmente).
-3. **Patch do gate**: encontra a função `is_access_gate_blocked` sozinho — via xref para a string `desktop_access_gate_blocked`, limites da função no `.pdata` e o prólogo característico (`sub rsp,28; cmp dword [rcx+0x100],3`) — e troca o início dela por `xor eax,eax; ret` (sempre retorna "não bloqueado"). Sem offsets fixos: funciona em builds diferentes.
-4. **Ícone**: recolore os frames do ícone embutido nos exes (launcher, Electron e Phoenix) com um gradiente vermelho→laranja (o Clyde branco é mantido), sem mudar tamanho de nada. Gera um `phoenix.ico` e substitui as cópias de `app.ico`.
-5. **Nome**: troca `Discord Canary` por `DiscordPhoenix` no `ProductName`/`FileDescription` dos exes, renomeia os atalhos para **Discord Phoenix** (Desktop e Menu Iniciar) já com o ícone novo, e ajusta `MuiCache`/`DisplayName` no registro.
-6. Força `distribution = "phoenix"` no `launcher_settings.toml`, para o launcher abrir sempre o Phoenix.
+1. Finds your install at `%LOCALAPPDATA%\DiscordCanary` and the current Phoenix build (`install-state/phoenix.toml`).
+2. Closes DiscordCanary (skip with `--no-kill`).
+3. **Gate patch**: locates `is_access_gate_blocked` on its own — via the xref to the `desktop_access_gate_blocked` string, the function bounds in `.pdata`, and its characteristic prologue (`sub rsp,28; cmp dword [rcx+0x100],3`) — then replaces its first bytes with `xor eax,eax; ret` (always returns "not blocked"). No hardcoded offsets: it works across builds.
+4. **Icon**: recolors the embedded icon frames in the exes (root launcher, Electron and Phoenix) with a red→orange gradient (the white Clyde is kept), without changing any sizes. Generates `phoenix.ico` and replaces the `app.ico` copies.
+5. **Name**: replaces `Discord Canary` with `DiscordPhoenix` in the exes' version resources (`ProductName`/`FileDescription`), renames the shortcuts to **Discord Phoenix** (Desktop and Start Menu) pointing at the new icon, and updates `MuiCache`/`DisplayName` in the registry.
+6. Forces `distribution = "phoenix"` in `launcher_settings.toml` so the launcher always opens Phoenix.
 
-Backups automáticos: cada exe ganha `<nome>.orig` e os `.ico` ganham `.preicon.bak` (uma vez só). Para reverter, restaure os backups.
+Automatic backups: every exe gets a `<name>.orig` and every `.ico` gets a `.preicon.bak` (created once). To revert, restore the backups.
 
-## Como usar
+## Usage
 
-Requisitos: Windows 10/11, Discord Canary instalado, Python 3.8+.
+Requirements: Windows 10/11, Discord Canary installed, Python 3.8+.
 
 ```powershell
-# feche o Discord Canary antes (o script fecha por você, sem --no-kill)
+# close Discord Canary first (the script does it for you unless --no-kill)
 py patch.py
 ```
 
-Modos:
+Options:
 
 ```powershell
-py patch.py --dry-run   # mostra o que seria feito, sem escrever nada
-py patch.py --no-kill   # não fecha o Discord automaticamente
+py patch.py --dry-run   # shows what would be done, writes nothing
+py patch.py --no-kill   # does not close DiscordCanary automatically
 ```
 
-Depois é só abrir o atalho **Discord Phoenix**.
+Then launch the **Discord Phoenix** shortcut.
 
-## O nome na busca do Windows
+## The name in Windows Search
 
-O ícone muda em todo lugar na hora. O **texto** na busca/Iniciar do Windows pode continuar mostrando "Discord Canary" por um tempo, porque o Windows mantém um cache próprio do nome do app (AppResolver + `AppsIndex.db` do SearchHost) que foi gravado na instalação/atualização — antes do patch. Para forçar a atualização:
+The icon changes everywhere immediately. The **text** in Windows Search/Start may keep showing "Discord Canary" for a while, because Windows keeps its own app-name cache (the AppResolver cache plus SearchHost's `AppsIndex.db`) recorded at install/update time — before the patch. To force a refresh:
 
-1. Feche o Discord Phoenix completamente.
-2. Apague os atalhos `Discord Canary.lnk` que o launcher recria a cada abertura (Desktop, Menu Iniciar) — ou crie uma **pasta** com esse nome no lugar (o launcher não consegue recriar o arquivo por cima de uma pasta; uma pasta não é lida como atalho pelo resolver).
-3. Com `explorer`, `SearchHost`, `StartMenuExperienceHost`, `ShellExperienceHost`, `TextInputHost`, `backgroundTaskHost` e `RuntimeBroker` parados (Gerenciador de Tarefas → Finalizar tarefa), apague:
+1. Quit Discord Phoenix completely.
+2. Delete any `Discord Canary.lnk` shortcuts the launcher recreates on every launch (Desktop, Start Menu) — or create a **folder** named `Discord Canary.lnk` in their place (the launcher cannot overwrite a folder with a file, and a folder is not read as a shortcut by the resolver).
+3. With `explorer`, `SearchHost`, `StartMenuExperienceHost`, `ShellExperienceHost`, `TextInputHost`, `backgroundTaskHost` and `RuntimeBroker` stopped (Task Manager → End task), delete:
    - `%LOCALAPPDATA%\Microsoft\Windows\Caches\{3DA71D5A-20CC-432F-A115-DFE92379E91F}*.db`
    - `%LOCALAPPDATA%\Packages\MicrosoftWindows.Client.CBS_cw5n1h2txyewy\LocalState\Search\AppsIndex.db` (+ `-wal`/`-shm`)
-4. Reabra o Explorer e pesquise de novo.
+4. Restart Explorer and search again.
 
-Na próxima atualização do Discord o nome também deve virar sozinho, porque os exes já estarão registrados como Phoenix.
+On the next Discord update the name should also flip on its own, since the exes are now registered as Phoenix.
 
-## Atualizações apagam o patch
+## Updates wipe the patch
 
-Toda atualização do Phoenix/Electron sobrescreve os exes e apaga gate, ícone e nome. É só rodar `py patch.py` de novo. Se numa build futura o script disser "gate: NÃO localizado", a função mudou de forma — aí precisa remapear (o método está descrito acima, na função `find_gate_patch_offset` do script).
+Every Phoenix/Electron update overwrites the exes and undoes the gate, icon and name patches. Just run `py patch.py` again. If a future build makes the script report "gate: NOT found", the function changed shape — it needs remapping (the method is described above and implemented in `find_gate_patch_offset`).
 
-## Efeito colateral conhecido
+## Known side effect
 
-Os exes modificados perdem a assinatura Authenticode. Consequência prática: o **Krisp** (supressão de ruído) se recusa a ligar porque o host não está mais assinado pela Discord ("host not verified as signed by Discord") — fica a supressão padrão. O resto do app funciona normalmente.
+Patched exes lose their Authenticode signature. Practical consequence: **Krisp** (noise suppression) refuses to enable itself because the host is no longer signed by Discord ("host not verified as signed by Discord") — you fall back to standard noise suppression. Everything else works normally.
 
-## Aviso
+## Disclaimer
 
-Projeto sem afiliação com a Discord Inc. Modificar o cliente pode violar os Termos de Serviço; use por sua conta e risco. Os patches são locais (só o seu PC) — nada é enviado para servidor nenhum além do tráfego normal do próprio app.
+Unaffiliated with Discord Inc. Modifying the client may violate the Terms of Service; use at your own risk. The patches are local to your PC — nothing is sent anywhere besides the app's own normal traffic.
