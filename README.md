@@ -31,6 +31,12 @@ Automatic backups: every exe gets a `<name>.orig` and every `.ico` gets a `.prei
 
 Requirements: Windows 10/11, Discord Canary installed, Python 3.8+.
 
+**Easiest way:** double-click **`patch.bat`**. It finds Python for you (and
+tells you where to get it if missing), closes Discord Canary, runs the
+patch and prints a summary at the end.
+
+Or from a terminal:
+
 ```powershell
 # close Discord Canary first (the script does it for you unless --no-kill)
 py patch.py

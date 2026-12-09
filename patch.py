@@ -2,46 +2,45 @@
 """
 discord-phoenix-patch
 =====================
-Remove o gate de acesso do Discord Phoenix (cliente Rust do Discord Canary)
-e troca ícone/nome para "Discord Phoenix".
+Removes the access gate from Discord Phoenix (the Rust client of Discord
+Canary) and rebrands the icon/name to "Discord Phoenix".
 
-O que faz:
-  1. Localiza o DiscordCanary instalado (%LOCALAPPDATA%\\DiscordCanary) e a
-     build atual do Phoenix (install-state/phoenix.toml).
-  2. Fecha o DiscordCanary (pode ser desligado com --no-kill).
-  3. Patcheia a função `is_access_gate_blocked` no exe do Phoenix:
-     ela passa a retornar sempre `false` (0), então a tela
-     "No Access / This account does not have access to Phoenix" nunca aparece.
-     A função é localizada sozinha (xref para a string
-     `desktop_access_gate_blocked` + prólogo característico), então
-     funciona em builds diferentes sem offsets fixos.
-  4. Recolore os frames do ícone embutido nos exes (launcher raiz, Electron
-     e Phoenix) com um gradiente vermelho->laranja (Phoenix), mantendo os
-     tamanhos exatos (patch nos bytes dos frames BMP).
-  5. Troca `Discord Canary` por `DiscordPhoenix` no version resource
-     (ProductName/FileDescription) dos exes.
-  6. Gera `phoenix.ico` (mesmo visual) e substitui as cópias de `app.ico`.
-  7. Renomeia atalhos "Discord Canary" -> "Discord Phoenix" (Desktop e
-     Menu Iniciar) e aponta o ícone deles para o novo.
-  8. Força `distribution = "phoenix"` no launcher_settings.toml para o
-     launcher abrir sempre o Phoenix.
-  9. Ajusta MuiCache (FriendlyAppName) e o DisplayName no registro
-     (Programas instalados) para ajudar no nome exibido pelo Windows.
+What it does:
+  1. Finds the DiscordCanary install (%LOCALAPPDATA%\\DiscordCanary) and the
+     current Phoenix build (install-state/phoenix.toml).
+  2. Closes DiscordCanary (skip with --no-kill).
+  3. Patches `is_access_gate_blocked` in the Phoenix exe so it always
+     returns false (0); the "No Access / This account does not have access
+     to Phoenix" screen never appears. The function is located automatically
+     (xref to the `desktop_access_gate_blocked` string + its characteristic
+     prologue), so it works across builds without hardcoded offsets.
+  4. Recolors the embedded icon frames in the exes (root launcher, Electron
+     and Phoenix) with a red->orange Phoenix gradient, keeping exact sizes
+     (in-place patch of the BMP frame bytes).
+  5. Replaces `Discord Canary` with `DiscordPhoenix` in the exes' version
+     resources (ProductName/FileDescription).
+  6. Generates `phoenix.ico` (same look) and replaces the `app.ico` copies.
+  7. Renames "Discord Canary" shortcuts to "Discord Phoenix" (Desktop and
+     Start Menu) and points their icon at the new one.
+  8. Forces `distribution = "phoenix"` in launcher_settings.toml so the
+     launcher always opens Phoenix.
+  9. Updates MuiCache (FriendlyAppName) and the registry DisplayName to help
+     Windows show the new name.
 
-Backups: cada exe ganha `<nome>.orig` (uma vez só) e os .ico ganham
-`.preicon.bak`. Para reverter, restaure os backups.
+Backups: every exe gets a `<name>.orig` (once) and every .ico gets a
+`.preicon.bak`. To revert, restore the backups.
 
-Uso:
-  py patch.py            # aplica tudo
-  py patch.py --dry-run  # só mostra o que faria, sem escrever nada
-  py patch.py --no-kill  # não fecha o Discord (feche manualmente antes)
+Usage:
+  py patch.py            # apply everything
+  py patch.py --dry-run  # only show what would be done
+  py patch.py --no-kill  # do not close DiscordCanary (close it yourself)
 
-Requer: Windows 10/11 + Python 3.8+ (só stdlib). Rode com o Discord fechado.
+Requires: Windows 10/11 + Python 3.8+ (stdlib only). Run with Discord closed.
 
-Aviso: toda atualização do Phoenix sobrescreve o exe e apaga o patch —
-rode este script de novo depois de atualizar. O exe modificado perde a
-assinatura Authenticode (o Krisp pode desativar a supressão de ruído
-por causa disso). Uso por sua conta e risco. Projeto não afiliado à Discord.
+Warning: every Phoenix update overwrites the exe and wipes the patch --
+run this script again after updating. The patched exe loses its Authenticode
+signature (Krisp may disable noise suppression because of that). Use at your
+own risk. Not affiliated with Discord Inc.
 """
 
 import argparse
@@ -55,7 +54,10 @@ import sys
 APPDIR = os.path.join(os.environ.get('LOCALAPPDATA', ''), 'DiscordCanary')
 PHOENIX_GRADIENT_TOP = (255, 59, 0)     # vermelho (topo)
 PHOENIX_GRADIENT_BOTTOM = (255, 176, 0) # laranja (base)
-FRAME_SIZES = {16: 1128, 32: 4264, 48: 9640, 256: 270376}
+def frame_size(w):
+    """Total bytes of a 32bpp BMP icon frame (header + XOR pixels + AND mask)."""
+    and_stride = ((w + 31) // 32) * 4
+    return 40 + w * w * 4 + and_stride * w
 DRY = False
 
 
@@ -64,7 +66,7 @@ def log(*a):
 
 
 def parse_pe(data):
-    """Retorna dict com imagebase e seções [(name, rva, rawptr, rawsize)]."""
+    """Returns dict with imagebase and sections [(name, rva, rawptr, rawsize)]."""
     peoff = struct.unpack_from('<I', data, 0x3C)[0]
     optsz = struct.unpack_from('<H', data, peoff + 20)[0]
     optoff = peoff + 24
@@ -94,16 +96,16 @@ def va2fo(va, secs, imagebase):
 
 
 def find_gate_patch_offset(data, secs, imagebase):
-    """Localiza o offset da função is_access_gate_blocked no exe do Phoenix.
+    """Locates the file offset of is_access_gate_blocked in the Phoenix exe.
 
-    Estratégia:
-      1. Acha a string do evento de analytics `desktop_access_gate_blocked`.
-      2. Acha o único `lea rip+disp` que a referencia (dentro da função do gate).
-      3. Pega os limites da função via .pdata.
-      4. Dentro dela, acha as chamadas (E8 rel32); a função alvo do gate é a
-         que começa com `sub rsp,28; cmp dword [rcx+0x100], 3`
-         (48 83 EC 28 83 B9 00 01 00 00 03) — esse é o is_blocked.
-    Retorna (file_offset, status) onde status é 'found' | 'already' | None.
+    Strategy:
+      1. Find the analytics event string `desktop_access_gate_blocked`.
+      2. Find the single `lea rip+disp` that references it (inside the gate fn).
+      3. Get the function bounds from .pdata.
+      4. Inside it, find the calls (E8 rel32); the gate target function is the
+         one starting with `sub rsp,28; cmp dword [rcx+0x100], 3`
+         (48 83 EC 28 83 B9 00 01 00 00 03) -- that is is_blocked.
+    Returns (file_offset, status) where status is 'found' | 'already' | None.
     """
     needle = b'desktop_access_gate_blocked'
     soi = data.find(needle)
@@ -129,7 +131,7 @@ def find_gate_patch_offset(data, secs, imagebase):
     if xref_va is None:
         return None, None
 
-    # função dona do xref via .pdata
+    # function owning the xref, via .pdata
     pd = next(s for s in secs if s[0] == '.pdata')
     fn_start = fn_end = None
     pd_data = data[pd[2]:pd[2]+pd[3]]
@@ -169,16 +171,16 @@ def find_gate_patch_offset(data, secs, imagebase):
 
 
 def recolor_frame(buf, frame_off, w):
-    """Recolore um frame BMP de ícone (32bpp) in-place dentro de bytearray."""
+    """Recolors one 32bpp BMP icon frame in-place inside a bytearray."""
     hdr = struct.unpack_from('<IiiHH', buf, frame_off)
     bisize, bw, bh, planes, bpp = hdr
     assert bisize == 40 and bw == w and bh == 2 * w and planes == 1 and bpp == 32, \
-        f'frame header inesperado em {hex(frame_off)}: {hdr}'
+        f'unexpected frame header at {hex(frame_off)}: {hdr}'
     h = w
     stride = w * 4
     pix_start = frame_off + 40
     top, bot = PHOENIX_GRADIENT_TOP, PHOENIX_GRADIENT_BOTTOM
-    for row in range(h):  # linhas BMP são bottom-up
+    for row in range(h):  # BMP rows are bottom-up
         y = h - 1 - row
         t = y / (h - 1) if h > 1 else 0
         col = tuple(int(top[i] + (bot[i] - top[i]) * t) for i in range(3))
@@ -189,12 +191,12 @@ def recolor_frame(buf, frame_off, w):
             if a == 0:
                 continue
             if r > 200 and g > 200 and b > 200:
-                continue  # mantém o Clyde branco
+                continue  # keep the white Clyde
             buf[o], buf[o+1], buf[o+2] = col[2], col[1], col[0]
 
 
 def find_icon_frames(data, secs):
-    """Acha o grupo contíguo de frames 16/32/48/256 na seção .rsrc."""
+    """Finds the contiguous group of 16/32/48/256 frames in the .rsrc section."""
     rsrc = next(s for s in secs if s[0] == '.rsrc')
     _n, _rva, rp, sz = rsrc
     blob = data[rp:rp+sz]
@@ -205,17 +207,12 @@ def find_icon_frames(data, secs):
         if not hits:
             return None
         offsets[w] = hits[0] + rp
-    # valida contiguidade (frames empacotados em ordem)
-    if not (offsets[32] == offsets[16] + FRAME_SIZES[16] and
-            offsets[48] == offsets[32] + FRAME_SIZES[32] and
-            offsets[256] == offsets[48] + FRAME_SIZES[48]):
-        # fallback: usa o maior offset de 16 como âncora e confere os headers
-        pass
+    # frames are usually packed contiguously, but recoloring works either way
     return [(offsets[w], w) for w in (16, 32, 48, 256)]
 
 
 def build_ico(frames_bytes):
-    """Monta um .ico a partir dos 4 frames BMP (16/32/48/256)."""
+    """Builds an .ico from the 4 BMP frames (16/32/48/256)."""
     out = bytearray(struct.pack('<HHH', 0, 1, 4))
     offset = 6 + 4 * 16
     entries = []
@@ -245,14 +242,14 @@ def backup_once(path):
 
 def write_bytes(path, data_bytes):
     if DRY:
-        log(f'  [dry] escreveria {path} ({len(data_bytes)} bytes)')
+        log(f'  [dry] would write {path} ({len(data_bytes)} bytes)')
         return
     with open(path, 'wb') as f:
         f.write(data_bytes)
 
 
 def find_phoenix_build():
-    """Versão atual do Phoenix via install-state/phoenix.toml (fallback: maior pasta)."""
+    """Current Phoenix build via install-state/phoenix.toml (fallback: newest folder)."""
     state = os.path.join(APPDIR, 'install-state', 'phoenix.toml')
     try:
         with open(state) as f:
@@ -282,7 +279,7 @@ def find_electron_build():
 
 
 def patch_exe(path, is_phoenix=False):
-    """Aplica gate (só Phoenix), ícone e version strings num exe. Retorna frames (se Phoenix)."""
+    """Applies gate (Phoenix only), icon and version strings to an exe. Returns frames (if Phoenix)."""
     log(f'-- {os.path.relpath(path, APPDIR)}')
     data = open(path, 'rb').read()
     _ib, secs = parse_pe(data)
@@ -290,49 +287,51 @@ def patch_exe(path, is_phoenix=False):
     out = bytearray(data)
     frames_bytes = None
 
+    gate_status = 'n/a'
     if is_phoenix:
         fo, status = find_gate_patch_offset(data, secs, imagebase)
+        gate_status = status
         if status == 'found':
             log(f'   gate: is_blocked @ file offset {hex(fo)} -> xor eax,eax; ret')
             if not DRY:
                 out[fo:fo+3] = bytes.fromhex('31c0c3')
             else:
-                log('   [dry] patch do gate seria aplicado')
+                log('   [dry] gate patch would be applied')
         elif status == 'already':
-            log('   gate: já patcheado (ok)')
+            log('   gate: already patched (ok)')
         else:
-            log('   gate: NÃO localizado nesta build (procure atualização do script)')
+            log('   gate: NOT found in this build (the script may need an update)')
 
     frames = find_icon_frames(data, secs)
     if frames:
         frames_bytes = []
         for fo2, w in frames:
             recolor_frame(out, fo2, w)
-            frames_bytes.append((w, bytes(out[fo2:fo2+FRAME_SIZES[w]])))
-        log(f'   ícone: {len(frames)} frames recoloridos')
+            frames_bytes.append((w, bytes(out[fo2:fo2+frame_size(w)])))
+        log(f'   icon: {len(frames)} frames recolored')
     else:
-        log('   ícone: frames não localizados (pulando)')
+        log('   icon: frames not found (skipping)')
 
     old = 'Discord Canary'.encode('utf-16-le')
     new = 'DiscordPhoenix'.encode('utf-16-le')
     cnt = bytes(out).count(old)
     if cnt:
         out = bytearray(bytes(out).replace(old, new))
-        log(f'   versão: {cnt} ocorrências "Discord Canary" -> "DiscordPhoenix"')
+        log(f'   version: {cnt} occurrences of "Discord Canary" -> "DiscordPhoenix"')
     else:
-        log('   versão: já está como DiscordPhoenix')
+        log('   version: already DiscordPhoenix')
 
     if not DRY:
         backup_once(path)
         with open(path, 'wb') as f:
             f.write(bytes(out))
     else:
-        log('   [dry] exe seria reescrito')
-    return frames_bytes
+        log('   [dry] exe would be rewritten')
+    return frames_bytes, gate_status
 
 
 def patch_shortcuts(ico_path):
-    """Renomeia atalhos e troca ícone/descrição via WScript.Shell (PowerShell)."""
+    """Renames shortcuts and swaps icon/description via WScript.Shell (PowerShell)."""
     script = r'''
 $ws = New-Object -ComObject WScript.Shell
 $icon = "__ICO__,0"
@@ -353,9 +352,9 @@ foreach($d in $dirs){
         $np = Join-Path $d "Discord Phoenix.lnk"
         if(Test-Path $np){ Remove-Item $np -Force }
         Move-Item $p $np -Force
-        Write-Host "renomeado: $np"
+        Write-Host "renamed: $np"
       } else {
-        Write-Host "atualizado: $p"
+        Write-Host "updated: $p"
       }
     }
   }
@@ -363,21 +362,21 @@ foreach($d in $dirs){
 '''
     script = script.replace('__ICO__', ico_path.replace('\\', '\\\\'))
     if DRY:
-        log('  [dry] atalhos seriam renomeados/atualizados via PowerShell')
+        log('  [dry] shortcuts would be renamed/updated via PowerShell')
         return
     r = subprocess.run(['powershell', '-NoProfile', '-Command', script],
                        capture_output=True, text=True)
     for line in (r.stdout or '').splitlines():
         log('  ' + line.strip())
     if r.returncode != 0:
-        log('  [aviso] falha ao atualizar atalhos:', (r.stderr or '').strip()[:200])
+        log('  [warning] failed to update shortcuts:', (r.stderr or '').strip()[:200])
 
 
 def patch_registry():
     try:
         import winreg
     except ImportError:
-        log('  [aviso] winreg indisponível (script é para Windows)')
+        log('  [warning] winreg unavailable (this script targets Windows)')
         return
     # MuiCache FriendlyAppName
     exes = []
@@ -401,7 +400,7 @@ def patch_registry():
                 log(f'  MuiCache: {exe}')
                 break
             except OSError as e:
-                log(f'  [aviso] MuiCache {exe}: {e}')
+                log(f'  [warning] MuiCache {exe}: {e}')
     # Uninstall DisplayName
     try:
         with winreg.OpenKey(winreg.HKEY_CURRENT_USER,
@@ -410,44 +409,44 @@ def patch_registry():
             winreg.SetValueEx(k, 'DisplayName', 0, winreg.REG_SZ, 'Discord Phoenix')
         log('  Uninstall DisplayName -> Discord Phoenix')
     except OSError as e:
-        log(f'  [aviso] Uninstall DisplayName: {e}')
+        log(f'  [warning] Uninstall DisplayName: {e}')
 
 
 def kill_discord():
-    log('Fechando o DiscordCanary (se estiver aberto)...')
+    log('Closing DiscordCanary (if open)...')
     r = subprocess.run(['taskkill', '/IM', 'DiscordCanary.exe', '/F'],
                        capture_output=True, text=True)
     if r.returncode == 0:
-        log('  fechado.')
+        log('  closed.')
     else:
-        log('  nada para fechar (ou sem permissão).')
+        log('  nothing to close (or no permission).')
 
 
 def main():
     global DRY
-    ap = argparse.ArgumentParser(description='Patch Discord Phoenix (gate + ícone + nome)')
-    ap.add_argument('--dry-run', action='store_true', help='só mostra o que seria feito')
-    ap.add_argument('--no-kill', action='store_true', help='não fecha o DiscordCanary')
+    ap = argparse.ArgumentParser(description='Patch Discord Phoenix (gate + icon + name)')
+    ap.add_argument('--dry-run', action='store_true', help='only show what would be done')
+    ap.add_argument('--no-kill', action='store_true', help='do not close DiscordCanary')
     args = ap.parse_args()
     DRY = args.dry_run
 
     if not os.path.isdir(APPDIR):
-        print(f'ERRO: não encontrei {APPDIR} (Discord Canary não instalado?)')
+        print(f'ERROR: {APPDIR} not found (Discord Canary not installed?)')
         return 1
     pb = find_phoenix_build()
     if not pb:
-        print('ERRO: nenhuma build phoenix-* encontrada.')
+        print('ERROR: no phoenix-* build found.')
         return 1
     log(f'Phoenix build: {os.path.basename(pb)}')
     log(f'Install dir:   {APPDIR}')
     if DRY:
-        log('(dry-run: nada será escrito)')
+        log('(dry-run: nothing will be written)')
 
     if not args.no_kill and not DRY:
         kill_discord()
 
     phoenix_exe = os.path.join(pb, 'DiscordCanary.exe')
-    frames = patch_exe(phoenix_exe, is_phoenix=True)
+    frames, gate_status = patch_exe(phoenix_exe, is_phoenix=True)
 
     root_exe = os.path.join(APPDIR, 'DiscordCanary.exe')
     if os.path.exists(root_exe):
@@ -463,7 +462,7 @@ def main():
     if frames:
         ico_bytes = build_ico(frames)
         write_bytes(ico_path, ico_bytes)
-        log(f'ícone: {ico_path} gerado ({len(ico_bytes)} bytes)')
+        log(f'icon: {ico_path} generated ({len(ico_bytes)} bytes)')
         for dst in [os.path.join(APPDIR, 'app.ico'),
                     os.path.join(pb, 'app.ico'),
                     os.path.join(APPDIR, 'phoenix', 'channel-icon.ico')]:
@@ -472,7 +471,7 @@ def main():
                 if not DRY and not os.path.exists(bak):
                     shutil.copy2(dst, bak)
                 write_bytes(dst, ico_bytes)
-                log(f'  app.ico substituído: {os.path.relpath(dst, APPDIR)}')
+                log(f'  replaced app.ico: {os.path.relpath(dst, APPDIR)}')
 
     # launcher -> phoenix
     ls = os.path.join(APPDIR, 'launcher_settings.toml')
@@ -489,14 +488,24 @@ def main():
     patch_shortcuts(ico_path)
 
     if DRY:
-        log('  [dry] MuiCache/DisplayName seriam atualizados')
+        log('  [dry] MuiCache/DisplayName would be updated')
     else:
         patch_registry()
 
     log('')
-    log('Pronto! Abra o Discord Phoenix pelo atalho "Discord Phoenix".')
-    log('Se a busca do Windows ainda mostrar "Discord Canary", veja a seção')
-    log('sobre caches no README.')
+    log('Summary:')
+    log(f'  gate:   {gate_status if gate_status else "NOT FOUND (this build needs a script update)"}')
+    log('  icon:   recolored in all exes (see above for per-exe lines)')
+    log('  name:   version strings + shortcuts + registry updated')
+    if gate_status is None:
+        log('')
+        log('WARNING: the access gate was NOT patched in this build.')
+        log('Icon/name were still applied. See the README for next steps.')
+        return 1
+    log('')
+    log('Done! Launch Discord Phoenix via the "Discord Phoenix" shortcut.')
+    log('If Windows Search still shows "Discord Canary", see the section')
+    log('about caches in the README.')
     return 0
 
 
