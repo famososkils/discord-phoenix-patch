@@ -25,5 +25,12 @@ echo Found Python: %PY%
 echo Running the patch. Discord Canary will be closed if it is open...
 echo.
 %PY% patch.py %*
+set "EXITCODE=%ERRORLEVEL%"
 echo.
+if "%EXITCODE%"=="2" (
+    echo Discord Canary is not installed yet ^(or Phoenix has not downloaded yet^).
+    echo Follow the steps above, then run this patch again.
+    echo.
+)
 pause
+exit /b %EXITCODE%

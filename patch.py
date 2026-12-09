@@ -50,8 +50,13 @@ import shutil
 import struct
 import subprocess
 import sys
+import webbrowser
 
-APPDIR = os.path.join(os.environ.get('LOCALAPPDATA', ''), 'DiscordCanary')
+APPDIR = os.environ.get('DISCORDCANARY_DIR') or os.path.join(
+    os.environ.get('LOCALAPPDATA', ''), 'DiscordCanary')
+# Official Discord Canary (Windows x64) installer, per Discord support docs.
+CANARY_DOWNLOAD_URL = ('https://discord.com/api/downloads/distributions/app/'
+                       'installers/latest?platform=win&channel=canary&arch=x64')
 PHOENIX_GRADIENT_TOP = (255, 59, 0)     # vermelho (topo)
 PHOENIX_GRADIENT_BOTTOM = (255, 176, 0) # laranja (base)
 def frame_size(w):
@@ -431,12 +436,37 @@ def main():
     DRY = args.dry_run
 
     if not os.path.isdir(APPDIR):
-        print(f'ERROR: {APPDIR} not found (Discord Canary not installed?)')
-        return 1
+        print('Discord Canary is not installed yet (nothing found at:')
+        print(f'  {APPDIR})')
+        print('')
+        print('To use this patch you need Discord Canary (the Phoenix client')
+        print('only ships with the Canary channel):')
+        print(f'  1. Download Discord Canary for Windows (x64):')
+        print(f'     {CANARY_DOWNLOAD_URL}')
+        print('  2. Install it and open it once (log in).')
+        print('  3. Wait until the Phoenix client has downloaded (look for a')
+        print('     "phoenix-*" folder next to the Canary install), close')
+        print('     Discord, then run this script again.')
+        if not DRY and sys.stdin.isatty():
+            try:
+                ans = input('\nOpen the download page now? [Y/n] ').strip().lower()
+            except EOFError:
+                ans = 'n'
+            if ans in ('', 'y', 'yes'):
+                webbrowser.open(CANARY_DOWNLOAD_URL)
+                print('Download page opened in your browser.')
+        return 2
     pb = find_phoenix_build()
     if not pb:
-        print('ERROR: no phoenix-* build found.')
-        return 1
+        print('Discord Canary is installed, but no Phoenix build was found yet.')
+        print('')
+        print('The Phoenix client downloads separately, in the background:')
+        print('  1. Open Discord Canary and log in.')
+        print('  2. Enable Phoenix (Settings) if prompted, and wait for the')
+        print('     download to finish (a "phoenix-*" folder appears under:')
+        print(f'     {APPDIR})')
+        print('  3. Close Discord Canary and run this script again.')
+        return 2
     log(f'Phoenix build: {os.path.basename(pb)}')
     log(f'Install dir:   {APPDIR}')
     if DRY:

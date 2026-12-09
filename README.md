@@ -31,6 +31,21 @@ Automatic backups: every exe gets a `<name>.orig` and every `.ico` gets a `.prei
 
 Requirements: Windows 10/11, Discord Canary installed, Python 3.8+.
 
+### Don't have Discord Canary yet?
+
+The Phoenix client only ships with the **Canary** channel. If the script
+says Discord Canary is not installed:
+
+1. Download Discord Canary for Windows (x64) — official link:
+   [discord.com/api/downloads/distributions/app/installers/latest?platform=win&channel=canary&arch=x64](https://discord.com/api/downloads/distributions/app/installers/latest?platform=win&channel=canary&arch=x64)
+2. Install it, open it once and log in.
+3. Wait until the Phoenix client has downloaded (a `phoenix-*` folder
+   appears under `%LOCALAPPDATA%\DiscordCanary`).
+4. Close Discord and run the patch (`patch.bat` or `py patch.py`).
+
+If you run the script without Canary installed, it prints these steps and
+offers to open the download page for you.
+
 **Easiest way:** double-click **`patch.bat`**. It finds Python for you (and
 tells you where to get it if missing), closes Discord Canary, runs the
 patch and prints a summary at the end.
