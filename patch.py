@@ -44,6 +44,7 @@ own risk. Not affiliated with Discord Inc.
 """
 
 import argparse
+import bisect
 import os
 import re
 import shutil
@@ -108,8 +109,9 @@ def find_gate_patch_offset(data, secs, imagebase):
       2. Find the single `lea rip+disp` that references it (inside the gate fn).
       3. Get the function bounds from .pdata.
       4. Inside it, find the calls (E8 rel32); the gate target function is the
-         one starting with `sub rsp,28; cmp dword [rcx+0x100], 3`
-         (48 83 EC 28 83 B9 00 01 00 00 03) -- that is is_blocked.
+         one starting with `sub rsp,28; cmp dword [rcx+<disp32>], 3`
+         (48 83 EC 28 83 B9 <disp32> 03) -- that is is_blocked. The field
+         offset changes between builds, so it is matched generically.
     Returns (file_offset, status) where status is 'found' | 'already' | None.
     """
     needle = b'desktop_access_gate_blocked'
@@ -156,7 +158,9 @@ def find_gate_patch_offset(data, secs, imagebase):
     fn_fo = va2fo(fn_start, secs, imagebase)
     fn_bytes = data[fn_fo:fn_fo + (fn_end - fn_start)]
 
-    prologue = bytes.fromhex('4883ec2883b90001000003')  # sub rsp,28; cmp [rcx+0x100],3
+    # is_blocked prologue: sub rsp,28; cmp dword [rcx+<disp32>],3
+    # (the field offset changes between builds, e.g. 0x100 -> 0x118)
+    prologue_re = re.compile(rb'\x48\x83\xec\x28\x83\xb9....\x03', re.S)
     already = bytes.fromhex('31c0c3')  # xor eax,eax; ret
     for m in re.finditer(rb'\xe8', fn_bytes):
         pos = m.start()
@@ -168,10 +172,73 @@ def find_gate_patch_offset(data, secs, imagebase):
         tgt_fo = va2fo(tgt_va, secs, imagebase)
         if tgt_fo is None:
             continue
-        if data[tgt_fo:tgt_fo+len(prologue)] == prologue:
+        if prologue_re.match(data[tgt_fo:tgt_fo+11]):
             return tgt_fo, 'found'
         if data[tgt_fo:tgt_fo+3] == already:
             return tgt_fo, 'already'
+    return None, None
+
+
+def find_screenshare_patch_offset(data, secs, imagebase):
+    """Locate the Brazil screen-share guard parser in the Phoenix exe.
+
+    The parser (in video_guard.rs) reads a server field and compares its
+    value against the experiment name `brazil_online_safety_of_women`
+    (length 29). Patching the parser entry to `xor eax,eax; ret` leaves
+    the caller-side pre-initialized "no restriction" state untouched, so
+    the Screen Sharing Unavailable / region modal never triggers.
+    Returns (file_offset, status): 'found' | 'already' | None.
+    """
+    needle = b'brazil_online_safety_of_women'
+    text_sec = next(s for s in secs if s[0] == '.text')
+    _n, text_rva, text_rp, text_sz = text_sec
+    text_bytes = data[text_rp:text_rp+text_sz]
+    text_base = imagebase + text_rva
+
+    # candidate function starts: pdata bounds for functions containing a
+    # lea xref to any occurrence of the experiment string
+    pd_sec = next(s for s in secs if s[0] == '.pdata')
+    pd_data = data[pd_sec[2]:pd_sec[2]+pd_sec[3]]
+    funcs = []
+    for i in range(0, len(pd_data) - 11, 12):
+        b, e, _u = struct.unpack('<III', pd_data[i:i+12])
+        if b:
+            funcs.append((imagebase + b, imagebase + e))
+    funcs.sort()
+    starts = [f[0] for f in funcs]
+
+    target_vas = set()
+    for m in re.finditer(re.escape(needle), data):
+        va = fo2va(m.start(), secs, imagebase)
+        if va:
+            target_vas.add(va)
+    already = bytes.fromhex('31c0c3')
+    candidates = []
+    for m in re.finditer(rb'[\x48\x4c]\x8d(.)', text_bytes, re.S):
+        if m.group(1)[0] & 0xC7 != 0x05:
+            continue
+        pos = m.start()
+        if pos + 7 > len(text_bytes):
+            continue
+        disp = struct.unpack('<i', text_bytes[pos+3:pos+7])[0]
+        va = text_base + pos
+        if va + 7 + disp in target_vas:
+            candidates.append(va)
+    for xref_va in candidates:
+        idx = bisect.bisect_right(starts, xref_va) - 1
+        if idx < 0:
+            continue
+        fn_start, fn_end = funcs[idx]
+        fn_fo = va2fo(fn_start, secs, imagebase)
+        if fn_fo is None:
+            continue
+        if data[fn_fo:fn_fo+3] == already:
+            return fn_fo, 'already'
+        # the parser compares the field length against 29 (0x1d) nearby:
+        # cmp rdx, 0x1d  ==  48 83 fa 1d
+        body = data[fn_fo:fn_fo + (fn_end - fn_start)]
+        if b'\x48\x83\xfa\x1d' in body:
+            return fn_fo, 'found'
     return None, None
 
 
@@ -293,6 +360,7 @@ def patch_exe(path, is_phoenix=False):
     frames_bytes = None
 
     gate_status = 'n/a'
+    ss_status = 'n/a'
     if is_phoenix:
         fo, status = find_gate_patch_offset(data, secs, imagebase)
         gate_status = status
@@ -306,6 +374,18 @@ def patch_exe(path, is_phoenix=False):
             log('   gate: already patched (ok)')
         else:
             log('   gate: NOT found in this build (the script may need an update)')
+
+        ss_fo, ss_status = find_screenshare_patch_offset(data, secs, imagebase)
+        if ss_status == 'found':
+            log(f'   screenshare guard: parser @ file offset {hex(ss_fo)} -> xor eax,eax; ret')
+            if not DRY:
+                out[ss_fo:ss_fo+3] = bytes.fromhex('31c0c3')
+            else:
+                log('   [dry] screenshare guard patch would be applied')
+        elif ss_status == 'already':
+            log('   screenshare guard: already patched (ok)')
+        else:
+            log('   screenshare guard: NOT found in this build (region lock may remain)')
 
     frames = find_icon_frames(data, secs)
     if frames:
@@ -332,7 +412,7 @@ def patch_exe(path, is_phoenix=False):
             f.write(bytes(out))
     else:
         log('   [dry] exe would be rewritten')
-    return frames_bytes, gate_status
+    return frames_bytes, gate_status, ss_status
 
 
 def patch_shortcuts(ico_path):
@@ -352,6 +432,7 @@ foreach($d in $dirs){
       $s = $ws.CreateShortcut($p)
       $s.IconLocation = $icon
       $s.Description = "Discord Phoenix"
+      $s.WorkingDirectory = "__APPDIR__"
       $s.Save()
       if($name -eq "Discord Canary.lnk"){
         $np = Join-Path $d "Discord Phoenix.lnk"
@@ -366,6 +447,7 @@ foreach($d in $dirs){
 }
 '''
     script = script.replace('__ICO__', ico_path.replace('\\', '\\\\'))
+    script = script.replace('__APPDIR__', APPDIR.replace('\\', '\\\\'))
     if DRY:
         log('  [dry] shortcuts would be renamed/updated via PowerShell')
         return
@@ -476,7 +558,7 @@ def main():
         kill_discord()
 
     phoenix_exe = os.path.join(pb, 'DiscordCanary.exe')
-    frames, gate_status = patch_exe(phoenix_exe, is_phoenix=True)
+    frames, gate_status, ss_status = patch_exe(phoenix_exe, is_phoenix=True)
 
     root_exe = os.path.join(APPDIR, 'DiscordCanary.exe')
     if os.path.exists(root_exe):
@@ -525,6 +607,7 @@ def main():
     log('')
     log('Summary:')
     log(f'  gate:   {gate_status if gate_status else "NOT FOUND (this build needs a script update)"}')
+    log(f'  screen: {ss_status if ss_status else "NOT FOUND (region lock may remain)"}')
     log('  icon:   recolored in all exes (see above for per-exe lines)')
     log('  name:   version strings + shortcuts + registry updated')
     if gate_status is None:
