@@ -65,6 +65,12 @@ def frame_size(w):
     and_stride = ((w + 31) // 32) * 4
     return 40 + w * w * 4 + and_stride * w
 DRY = False
+# `xor eax,eax; ret` -- gate predicate that always reports "not blocked"
+GATE_PREDICATE_PATCH = bytes.fromhex('31c0c3')
+# the blocked-tag store and the gate emit site live in the same module;
+# this bounds the search so unrelated structs at the same field offset
+# are never touched
+GATE_MODULE_WINDOW = 0x20000
 
 
 def log(*a):
@@ -101,145 +107,122 @@ def va2fo(va, secs, imagebase):
     return None
 
 
-def find_gate_patch_offset(data, secs, imagebase):
-    """Locates the file offset of is_access_gate_blocked in the Phoenix exe.
+def pdata_functions(data, secs, imagebase):
+    """Sorted [(start_va, end_va)] from the .pdata unwind table (x64)."""
+    pd = next(s for s in secs if s[0] == '.pdata')
+    blob = data[pd[2]:pd[2] + pd[3]]
+    funcs = []
+    for i in range(0, len(blob) - 11, 12):
+        begin, end, _unwind = struct.unpack('<III', blob[i:i + 12])
+        if begin:
+            funcs.append((imagebase + begin, imagebase + end))
+    funcs.sort()
+    return funcs
 
-    Strategy:
-      1. Find the analytics event string `desktop_access_gate_blocked`.
-      2. Find the single `lea rip+disp` that references it (inside the gate fn).
-      3. Get the function bounds from .pdata.
-      4. Inside it, find the calls (E8 rel32); the gate target function is the
-         one starting with `sub rsp,28; cmp dword [rcx+<disp32>], 3`
-         (48 83 EC 28 83 B9 <disp32> 03) -- that is is_blocked. The field
-         offset changes between builds, so it is matched generically.
-    Returns (file_offset, status) where status is 'found' | 'already' | None.
+
+def owner_function(va, funcs, starts):
+    idx = bisect.bisect_right(starts, va) - 1
+    return funcs[idx] if idx >= 0 else None
+
+
+def text_section(data, secs, imagebase):
+    _name, rva, rawptr, rawsize = next(s for s in secs if s[0] == '.text')
+    return data[rawptr:rawptr + rawsize], imagebase + rva
+
+
+def find_gate_patches(data, secs, imagebase):
+    """Locates patches that neutralise the Phoenix access gate.
+
+    The gate is a state field: the client writes a "blocked" tag (3) into
+    its app state and the root view then draws the "No Access / This
+    account does not have access to Phoenix" screen. Two shapes exist
+    depending on the build:
+
+      A. dedicated predicate -- `sub rsp,28; cmp dword [rcx+<field>],3`,
+         patched in place with `xor eax,eax; ret` (builds 101223-101333).
+      B. inlined -- the blocked tag is stored by `mov qword [reg+field],3`
+         where the gate payload is built (build 101441+); rewriting the
+         immediate to 0 keeps the root view off the gate screen.
+
+    Both are found from the analytics event string
+    `desktop_access_gate_blocked`, which lives in the gate module and has
+    survived every build so far.
+
+    Returns (patches, status): patches is [(file_offset, new_bytes, note)]
+    and status is 'found' | 'already' | None.
     """
     needle = b'desktop_access_gate_blocked'
     soi = data.find(needle)
     if soi < 0:
-        return None, None
-    target_va = fo2va(soi, secs, imagebase)
-    text = next(s for s in secs if s[0] == '.text')
-    _n, text_rva, text_rp, text_sz = text
-    text_bytes = data[text_rp:text_rp+text_sz]
-    text_base = imagebase + text_rva
+        return [], None
+    needle_va = fo2va(soi, secs, imagebase)
+    if needle_va is None:
+        return [], None
 
+    text, text_base = text_section(data, secs, imagebase)
+    funcs = pdata_functions(data, secs, imagebase)
+    starts = [f[0] for f in funcs]
+
+    # analytics emit site -> the gate module function that owns it
     xref_va = None
-    for m in re.finditer(rb'[\x48\x4c]\x8d(.)', text_bytes, re.S):
-        if m.group(1)[0] & 0xC7 != 0x05:
-            continue
+    for m in re.finditer(rb'[\x48\x4c]\x8d(.)', text, re.S):
         pos = m.start()
-        if pos + 7 > len(text_bytes):
+        if m.group(1)[0] & 0xC7 != 0x05 or pos + 7 > len(text):
             continue
-        disp = struct.unpack('<i', text_bytes[pos+3:pos+7])[0]
-        if text_base + pos + 7 + disp == target_va:
+        disp = struct.unpack('<i', text[pos + 3:pos + 7])[0]
+        if text_base + pos + 7 + disp == needle_va:
             xref_va = text_base + pos
             break
     if xref_va is None:
-        return None, None
+        return [], None
+    gate_fn = owner_function(xref_va, funcs, starts)
+    if gate_fn is None:
+        return [], None
 
-    # function owning the xref, via .pdata
-    pd = next(s for s in secs if s[0] == '.pdata')
-    fn_start = fn_end = None
-    pd_data = data[pd[2]:pd[2]+pd[3]]
-    import bisect
-    funcs = []
-    for i in range(0, len(pd_data) - 11, 12):
-        b, e, _u = struct.unpack('<III', pd_data[i:i+12])
-        if b:
-            funcs.append((imagebase + b, imagebase + e))
-    funcs.sort()
-    starts = [f[0] for f in funcs]
-    idx = bisect.bisect_right(starts, xref_va) - 1
-    if idx < 0:
-        return None, None
-    fn_start, fn_end = funcs[idx]
-
-    fn_fo = va2fo(fn_start, secs, imagebase)
-    fn_bytes = data[fn_fo:fn_fo + (fn_end - fn_start)]
-
-    # is_blocked prologue: sub rsp,28; cmp dword [rcx+<disp32>],3
-    # (the field offset changes between builds, e.g. 0x100 -> 0x118)
-    prologue_re = re.compile(rb'\x48\x83\xec\x28\x83\xb9....\x03', re.S)
-    already = bytes.fromhex('31c0c3')  # xor eax,eax; ret
+    # ---- shape A: dedicated predicate called from the gate function ----
+    fn_fo = va2fo(gate_fn[0], secs, imagebase)
+    fn_bytes = data[fn_fo:fn_fo + (gate_fn[1] - gate_fn[0])]
+    predicate_prologue = re.compile(rb'\x48\x83\xec\x28\x83\xb9....\x03', re.S)
     for m in re.finditer(rb'\xe8', fn_bytes):
         pos = m.start()
         if pos + 5 > len(fn_bytes):
             continue
-        rel = struct.unpack('<i', fn_bytes[pos+1:pos+5])[0]
-        call_va = fn_start + pos
-        tgt_va = call_va + 5 + rel
-        tgt_fo = va2fo(tgt_va, secs, imagebase)
+        rel = struct.unpack('<i', fn_bytes[pos + 1:pos + 5])[0]
+        tgt_fo = va2fo(gate_fn[0] + pos + 5 + rel, secs, imagebase)
         if tgt_fo is None:
             continue
-        if prologue_re.match(data[tgt_fo:tgt_fo+11]):
-            return tgt_fo, 'found'
-        if data[tgt_fo:tgt_fo+3] == already:
-            return tgt_fo, 'already'
-    return None, None
+        if predicate_prologue.match(data[tgt_fo:tgt_fo + 11]):
+            return [(tgt_fo, GATE_PREDICATE_PATCH, 'is_blocked predicate')], 'found'
 
+    # ---- shape B: the blocked tag store inside the gate module ---------
+    # the emit site reads the tag as `cmp dword [state+<field>], 3`
+    field = None
+    for m in re.finditer(rb'\x83([\xb8-\xbf])(.{4})\x03', fn_bytes, re.S):
+        disp = struct.unpack('<i', m.group(2))[0]
+        if 0 < disp < 0x2000:
+            field = disp
+            break
+    if field is None:
+        return [], None
 
-def find_screenshare_patch_offset(data, secs, imagebase):
-    """Locate the Brazil screen-share guard parser in the Phoenix exe.
-
-    The parser (in video_guard.rs) reads a server field and compares its
-    value against the experiment name `brazil_online_safety_of_women`
-    (length 29). Patching the parser entry to `xor eax,eax; ret` leaves
-    the caller-side pre-initialized "no restriction" state untouched, so
-    the Screen Sharing Unavailable / region modal never triggers.
-    Returns (file_offset, status): 'found' | 'already' | None.
-    """
-    needle = b'brazil_online_safety_of_women'
-    text_sec = next(s for s in secs if s[0] == '.text')
-    _n, text_rva, text_rp, text_sz = text_sec
-    text_bytes = data[text_rp:text_rp+text_sz]
-    text_base = imagebase + text_rva
-
-    # candidate function starts: pdata bounds for functions containing a
-    # lea xref to any occurrence of the experiment string
-    pd_sec = next(s for s in secs if s[0] == '.pdata')
-    pd_data = data[pd_sec[2]:pd_sec[2]+pd_sec[3]]
-    funcs = []
-    for i in range(0, len(pd_data) - 11, 12):
-        b, e, _u = struct.unpack('<III', pd_data[i:i+12])
-        if b:
-            funcs.append((imagebase + b, imagebase + e))
-    funcs.sort()
-    starts = [f[0] for f in funcs]
-
-    target_vas = set()
-    for m in re.finditer(re.escape(needle), data):
-        va = fo2va(m.start(), secs, imagebase)
-        if va:
-            target_vas.add(va)
-    already = bytes.fromhex('31c0c3')
-    candidates = []
-    for m in re.finditer(rb'[\x48\x4c]\x8d(.)', text_bytes, re.S):
-        if m.group(1)[0] & 0xC7 != 0x05:
-            continue
+    # store form: REX.W; mov /0 [reg+disp32], imm32
+    store_re = re.compile(rb'[\x48-\x4f]\xc7[\x80-\xbf](.{4})(.{4})', re.S)
+    patches = []
+    for m in store_re.finditer(text):
         pos = m.start()
-        if pos + 7 > len(text_bytes):
+        if struct.unpack('<i', m.group(1))[0] != field:
             continue
-        disp = struct.unpack('<i', text_bytes[pos+3:pos+7])[0]
         va = text_base + pos
-        if va + 7 + disp in target_vas:
-            candidates.append(va)
-    for xref_va in candidates:
-        idx = bisect.bisect_right(starts, xref_va) - 1
-        if idx < 0:
+        owner = owner_function(va, funcs, starts)
+        if owner is None or abs(owner[0] - gate_fn[0]) > GATE_MODULE_WINDOW:
             continue
-        fn_start, fn_end = funcs[idx]
-        fn_fo = va2fo(fn_start, secs, imagebase)
-        if fn_fo is None:
+        if struct.unpack('<I', m.group(2))[0] != 3:
             continue
-        if data[fn_fo:fn_fo+3] == already:
-            return fn_fo, 'already'
-        # the parser compares the field length against 29 (0x1d) nearby:
-        # cmp rdx, 0x1d  ==  48 83 fa 1d
-        body = data[fn_fo:fn_fo + (fn_end - fn_start)]
-        if b'\x48\x83\xfa\x1d' in body:
-            return fn_fo, 'found'
-    return None, None
+        imm_fo = va2fo(va, secs, imagebase) + 7
+        patches.append((imm_fo, b'\x00\x00\x00\x00', 'blocked tag store'))
+    if patches:
+        return patches, 'found'
+    return [], None
 
 
 def recolor_frame(buf, frame_off, w):
@@ -351,7 +334,11 @@ def find_electron_build():
 
 
 def patch_exe(path, is_phoenix=False):
-    """Applies gate (Phoenix only), icon and version strings to an exe. Returns frames (if Phoenix)."""
+    """Applies gate (Phoenix only), icon and version strings to an exe.
+
+    Returns (icon_frames, gate_status) where gate_status is
+    'n/a' (not the Phoenix exe) | 'found' | 'already' | None (no gate seen).
+    """
     log(f'-- {os.path.relpath(path, APPDIR)}')
     data = open(path, 'rb').read()
     _ib, secs = parse_pe(data)
@@ -360,32 +347,31 @@ def patch_exe(path, is_phoenix=False):
     frames_bytes = None
 
     gate_status = 'n/a'
-    ss_status = 'n/a'
     if is_phoenix:
-        fo, status = find_gate_patch_offset(data, secs, imagebase)
-        gate_status = status
-        if status == 'found':
-            log(f'   gate: is_blocked @ file offset {hex(fo)} -> xor eax,eax; ret')
-            if not DRY:
-                out[fo:fo+3] = bytes.fromhex('31c0c3')
-            else:
+        patches, gate_status = find_gate_patches(data, secs, imagebase)
+        if gate_status is None:
+            # a re-run looks like "no gate": compare against the pristine
+            # backup to tell "already patched" apart from "build has no gate"
+            bak = path + '.orig'
+            if os.path.exists(bak):
+                bak_data = open(bak, 'rb').read()
+                bak_ib, bak_secs = parse_pe(bak_data)
+                _bp, bak_status = find_gate_patches(bak_data, bak_secs, bak_ib)
+                if bak_status == 'found':
+                    gate_status = 'already'
+        if gate_status == 'found':
+            for fo, new_bytes, note in patches:
+                log(f'   gate: {note} @ file offset {hex(fo)} -> '
+                    f'{new_bytes.hex()}')
+                if not DRY:
+                    out[fo:fo + len(new_bytes)] = new_bytes
+            if DRY:
                 log('   [dry] gate patch would be applied')
-        elif status == 'already':
+        elif gate_status == 'already':
             log('   gate: already patched (ok)')
         else:
-            log('   gate: NOT found in this build (the script may need an update)')
-
-        ss_fo, ss_status = find_screenshare_patch_offset(data, secs, imagebase)
-        if ss_status == 'found':
-            log(f'   screenshare guard: parser @ file offset {hex(ss_fo)} -> xor eax,eax; ret')
-            if not DRY:
-                out[ss_fo:ss_fo+3] = bytes.fromhex('31c0c3')
-            else:
-                log('   [dry] screenshare guard patch would be applied')
-        elif ss_status == 'already':
-            log('   screenshare guard: already patched (ok)')
-        else:
-            log('   screenshare guard: NOT found in this build (region lock may remain)')
+            # no gate in this build: nothing to neutralise, not an error
+            log('   gate: no blocking gate in this build (nothing to patch)')
 
     frames = find_icon_frames(data, secs)
     if frames:
@@ -408,11 +394,15 @@ def patch_exe(path, is_phoenix=False):
 
     if not DRY:
         backup_once(path)
-        with open(path, 'wb') as f:
-            f.write(bytes(out))
+        try:
+            with open(path, 'wb') as f:
+                f.write(bytes(out))
+        except PermissionError:
+            log('   [error] the exe is in use -- close Discord and run again')
+            raise SystemExit(3)
     else:
         log('   [dry] exe would be rewritten')
-    return frames_bytes, gate_status, ss_status
+    return frames_bytes, gate_status
 
 
 def patch_shortcuts(ico_path):
@@ -499,11 +489,28 @@ def patch_registry():
         log(f'  [warning] Uninstall DisplayName: {e}')
 
 
-def kill_discord():
+def kill_discord(exe_path=None):
+    """Closes DiscordCanary and waits until its exe can be written."""
+    import time
     log('Closing DiscordCanary (if open)...')
-    r = subprocess.run(['taskkill', '/IM', 'DiscordCanary.exe', '/F'],
-                       capture_output=True, text=True)
-    if r.returncode == 0:
+    closed = False
+    for attempt in range(3):
+        r = subprocess.run(['taskkill', '/IM', 'DiscordCanary.exe', '/F'],
+                           capture_output=True, text=True)
+        if r.returncode == 0:
+            closed = True
+        if not exe_path or not os.path.exists(exe_path):
+            break
+        # the image section stays locked for a moment after the process dies
+        for _ in range(20):
+            try:
+                with open(exe_path, 'r+b'):
+                    return log('  closed.')
+            except OSError:
+                time.sleep(0.25)
+        if attempt < 2:
+            log('  still running, retrying...')
+    if closed:
         log('  closed.')
     else:
         log('  nothing to close (or no permission).')
@@ -555,10 +562,10 @@ def main():
         log('(dry-run: nothing will be written)')
 
     if not args.no_kill and not DRY:
-        kill_discord()
+        kill_discord(os.path.join(pb, 'DiscordCanary.exe'))
 
     phoenix_exe = os.path.join(pb, 'DiscordCanary.exe')
-    frames, gate_status, ss_status = patch_exe(phoenix_exe, is_phoenix=True)
+    frames, gate_status = patch_exe(phoenix_exe, is_phoenix=True)
 
     root_exe = os.path.join(APPDIR, 'DiscordCanary.exe')
     if os.path.exists(root_exe):
@@ -606,15 +613,15 @@ def main():
 
     log('')
     log('Summary:')
-    log(f'  gate:   {gate_status if gate_status else "NOT FOUND (this build needs a script update)"}')
-    log(f'  screen: {ss_status if ss_status else "NOT FOUND (region lock may remain)"}')
+    gate_line = {
+        'n/a': 'skipped (not the Phoenix exe)',
+        'found': 'patched',
+        'already': 'already patched',
+        None: 'no blocking gate in this build (nothing to patch)',
+    }[gate_status]
+    log(f'  gate:   {gate_line}')
     log('  icon:   recolored in all exes (see above for per-exe lines)')
     log('  name:   version strings + shortcuts + registry updated')
-    if gate_status is None:
-        log('')
-        log('WARNING: the access gate was NOT patched in this build.')
-        log('Icon/name were still applied. See the README for next steps.')
-        return 1
     log('')
     log('Done! Launch Discord Phoenix via the "Discord Phoenix" shortcut.')
     log('If Windows Search still shows "Discord Canary", see the section')

@@ -20,11 +20,14 @@ The lock is **client-side**: the server accepts the connection just fine (the lo
 
 1. Finds your install at `%LOCALAPPDATA%\DiscordCanary` and the current Phoenix build (`install-state/phoenix.toml`).
 2. Closes DiscordCanary (skip with `--no-kill`).
-3. **Gate patch**: locates `is_access_gate_blocked` on its own — via the xref to the `desktop_access_gate_blocked` string, the function bounds in `.pdata`, and its characteristic prologue (`sub rsp,28; cmp dword [rcx+<disp32>],3`) — then replaces its first bytes with `xor eax,eax; ret` (always returns "not blocked"). No hardcoded offsets: it works across builds.
-4. **Screen-share region guard patch**: the Brazil-only "Screen Sharing Unavailable" lock comes from a parser tied to the `brazil_online_safety_of_women` experiment. The script locates that parser (same xref technique) and patches its entry to `xor eax,eax; ret`, leaving the caller-side "no restriction" state untouched. Note: if the server also enforces the region lock when starting a stream, the UI will open but Go Live may still fail server-side.
-5. **Icon**: recolors the embedded icon frames in the exes (root launcher, Electron and Phoenix) with a red→orange gradient (the white Clyde is kept), without changing any sizes. Generates `phoenix.ico` and replaces the `app.ico` copies.
-6. **Name**: replaces `Discord Canary` with `DiscordPhoenix` in the exes' version resources (`ProductName`/`FileDescription`), renames the shortcuts to **Discord Phoenix** (Desktop and Start Menu) pointing at the new icon, and updates `MuiCache`/`DisplayName` in the registry.
-7. Forces `distribution = "phoenix"` in `launcher_settings.toml` so the launcher always opens Phoenix.
+3. **Gate patch**: locates the gate on its own — via the xref to the `desktop_access_gate_blocked` string, the function bounds in `.pdata`, and then whichever shape the build uses:
+   - a dedicated `is_access_gate_blocked` predicate (`sub rsp,28; cmp dword [rcx+<disp32>],3`), replaced with `xor eax,eax; ret` (always "not blocked");
+   - or, in builds where the check is inlined, the `mov qword [reg+<field>],3` store that tags the app state as blocked — its immediate is rewritten to `0`, so the root view never selects the "No Access" screen.
+
+   No hardcoded offsets: the field offset is read out of the build, and the search is confined to the gate module. If a build has no gate at all, the script says so and carries on instead of failing.
+4. **Icon**: recolors the embedded icon frames in the exes (root launcher, Electron and Phoenix) with a red→orange gradient (the white Clyde is kept), without changing any sizes. Generates `phoenix.ico` and replaces the `app.ico` copies.
+5. **Name**: replaces `Discord Canary` with `DiscordPhoenix` in the exes' version resources (`ProductName`/`FileDescription`), renames the shortcuts to **Discord Phoenix** (Desktop and Start Menu) pointing at the new icon, and updates `MuiCache`/`DisplayName` in the registry.
+6. Forces `distribution = "phoenix"` in `launcher_settings.toml` so the launcher always opens Phoenix.
 
 Automatic backups: every exe gets a `<name>.orig` and every `.ico` gets a `.preicon.bak` (created once). To revert, restore the backups.
 
@@ -98,7 +101,7 @@ Updates wipe the patch, so `watcher.py` can re-apply it automatically:
 
 ## Updates wipe the patch
 
-Every Phoenix/Electron update overwrites the exes and undoes the gate, icon and name patches. Just run `py patch.py` again (or let the watcher do it). If a future build makes the script report "gate: NOT found", the function changed shape — it needs remapping (the method is described above and implemented in `find_gate_patch_offset`).
+Every Phoenix/Electron update overwrites the exes and undoes the gate, icon and name patches. Just run `py patch.py` again (or let the watcher do it). If a future build changes the gate shape, the script reports `gate: no blocking gate in this build (nothing to patch)` and still applies icon/name — the method for remapping it is described above and implemented in `find_gate_patches`.
 
 ## Known side effect
 

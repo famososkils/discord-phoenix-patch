@@ -75,6 +75,7 @@ def newest_build(prefix_pattern):
 def tracked_files():
     files = [
         os.path.join(APPDIR, 'install-state', 'phoenix.toml'),
+        os.path.join(APPDIR, 'launcher_settings.toml'),
         os.path.join(APPDIR, 'DiscordCanary.exe'),
     ]
     pb = newest_build(r'phoenix-\d+\.\d+\.\d+$')
